@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""
+IPDRONE v2.0 - Advanced IP Geolocation Tool (improved)
+
+Features:
+- requests.Session with retries/backoff
+- CSV export with csv module
+- Batch processing with optional ThreadPoolExecutor (concurrency control)
+- Rate-limiting delay option
+- Extra ip-api fields: as, mobile, proxy, reverse
+- Optional provider switching (ip-api by default)
+- Cross-platform colors via colorama
+- Optional progress bar (tqdm)
+"""
+import argparse
+import csv
+import json
+import sys
+import time
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+# Optional progress bar
+try:
+    from tqdm import tqdm
+except Exception:
+    tqdm = None
+
+# Cross-platform coloring
+try:
+    from colorama import init as colorama_init, Fore, Style
+    colorama_init(autoreset=True)
+    RED = Fore.RED
+    GREEN = Fore.GREEN
+    YELLOW = Fore.YELLOW
+    BLUE = Fore.BLUE
+    CYAN = Fore.CYAN
+    BOLD = Style.BRIGHT
+    RESET = Style.RESET_ALL
+except Exception:
+    RED = '\033[31m'
+    GREEN = '\033[92m'
+    YELLOW = '\033[93m'
+    BLUE = '\033[94m'
+    CYAN = '\033[96m'
+    BOLD = '\033[01m'
+    RESET = '\033[0m'
+
+BANNER = f"""
+{RED}╔═══════════════════════════════════════════════════════╗
+║                                                       ║
+║     ██████╗ ██████╗ ██████╗  ██████╗ ███╗   ██╗███████╗
+║     ██╔══██╗██╔══██╗██╔══██╗██╔═══██╗████╗  ██║██╔════╝
+║     ██████╔╝██████╔╝██████╔╝██║   ██║██╔██╗ ██║█████╗  
+║     ██╔═══╝ ██╔══██╗██╔═══╝ ██║   ██║██║╚██╗██║██╔══╝  
+║     ██║     ██║  ██║██║     ╚██████╔╝██║ ╚████║███████╗
+║     ╚═╝     ╚═╝  ╚═╝╚═╝      ╚═════╝ ╚═╝  ╚═══╝╚══════╝
+║                                                       ║
+║                  v2.0 - Advanced                      ║
+╚═══════════════════════════════════════════════════════╝
+{RESET}
+{GREEN}{BOLD}    <===[ coded by N17RO ]===>{RESET}
+{YELLOW}{BOLD}    <---(( search on youtube Noob Hackers ))--->{RESET}
+"""
+
+DEFAULT_PROVIDER = "ip-api"  # currently only ip-api implemented
+
+def parse_arguments():
+    parser = argparse.ArgumentParser(description="IPDRONE - Advanced IP Geolocation Tool")
+    parser.add_argument("-t", "--target", type=str, help="Target IP address (e.g., 8.8.8.8)")
+    parser.add_argument("-f", "--file", type=str, help="File with list of IPs (one per line)")
+    parser.add_argument("-o", "--output", type=str, help="Save output to file")
+    parser.add_argument("--map", action="store_true", help="Open location in Google Maps")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
+    parser.add_argument("--short", action="store_true", help="Compact output")
+    parser.add_argument("--timeout", type=int, default=10, help="Request timeout (s)")
+    parser.add_argument("--own", action="store_true", help="Auto-detect own public IP")
+    parser.add_argument("--csv", action="store_true", help="Export results in CSV")
+    parser.add_argument("--delay", type=float, default=1.0, help="Delay between requests in batch mode (s)")
+    parser.add_argument("--max-workers", type=int, default=5, help="Max concurrent workers for parallel batch processing")
+    parser.add_argument("--no-progress", action="store_true", help="Disable progress bar")
+    parser.add_argument("--provider", type=str, default=DEFAULT_PROVIDER, help="Provider: ip-api (default)")
+    return parser.parse_args()
+
+def create_session(timeout=10):
+    session = requests.Session()
+    retries = Retry(
+        total=3,
+        backoff_factor=0.5,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=frozenset(['GET', 'POST'])
+    )
+    adapter = HTTPAdapter(max_retries=retries)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update({"User-Agent": "ipdrone/2.0", "Accept": "application/json"})
+    session.request_timeout = timeout
+    return session
+
+SESSION = create_session()
+
+def get_own_ip():
+    try:
+        r = SESSION.get('https://api.ipify.org?format=json', timeout=5)
+        r.raise_for_status()
+        return r.json().get('ip')
+    except Exception:
+        return None
+
+def fetch_ip_api(ip, timeout=10):
+    # Request fields: status,message,query,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,reverse,mobile,proxy
+    url = f"https://ip-api.com/json/{ip}?fields=status,message,query,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,reverse,mobile,proxy"
+    r = SESSION.get(url, timeout=timeout)
+    if r.status_code == 429:
+        return None, "Rate limited (HTTP 429)"
+    r.raise_for_status()
+    data = r.json()
+    if data.get('status') == 'fail':
+        return None, f"API error: {data.get('message')}"
+    return data, None
+
+def get_ip_info(ip, timeout=10, provider=DEFAULT_PROVIDER):
+    try:
+        if provider == 'ip-api':
+            return fetch_ip_api(ip, timeout=timeout)
+        else:
+            return None, f"Unknown provider: {provider}"
+    except requests.exceptions.Timeout:
+        return None, f"Timeout after {timeout}s"
+    except requests.exceptions.ConnectionError:
+        return None, "Connection error"
+    except json.JSONDecodeError:
+        return None, "Invalid response (non-JSON)"
+    except Exception as e:
+        return None, f"Unexpected error: {e}"
+
+def format_output(data, short=False, csv_mode=False):
+    if not data:
+        return ""
+    ip = data.get('query', 'N/A')
+    city = data.get('city', 'N/A')
+    region = data.get('regionName', data.get('region', 'N/A'))
+    country = data.get('country', 'N/A')
+    country_code = data.get('countryCode', 'N/A')
+    isp = data.get('isp', 'N/A')
+    org = data.get('org', 'N/A')
+    lat = data.get('lat', '')
+    lon = data.get('lon', '')
+    zipc = data.get('zip', 'N/A')
+    tz = data.get('timezone', 'N/A')
+    as_field = data.get('as', 'N/A')
+    reverse = data.get('reverse', 'N/A')
+    mobile = data.get('mobile', False)
+    proxy = data.get('proxy', False)
+
+    if csv_mode:
+        return {
+            'ip': ip,
+            'city': city,
+            'region': region,
+            'country': country,
+            'country_code': country_code,
+            'isp': isp,
+            'org': org,
+            'as': as_field,
+            'lat': lat,
+            'lon': lon,
+            'zip': zipc,
+            'timezone': tz,
+            'reverse': reverse,
+            'mobile': mobile,
+            'proxy': proxy
+        }
+
+    if short:
+        return f"{CYAN}IP:{RESET} {ip} | {GREEN}City:{RESET} {city} | {YELLOW}ISP:{RESET} {isp}"
+
+    return f"""
+{GREEN}{BOLD}┌──────────────────────────────────────────┐{RESET}
+{GREEN}{BOLD}│           IP GEOLOCATION INFO            │{RESET}
+{GREEN}{BOLD}├──────────────────────────────────────────┤{RESET}
+{YELLOW}{BOLD}│ IP Address    : {RESET}{CYAN}{ip}{RESET}
+{YELLOW}{BOLD}│ Country       : {RESET}{country} ({country_code})
+{YELLOW}{BOLD}│ Region        : {RESET}{region}
+{YELLOW}{BOLD}│ City          : {RESET}{city}
+{YELLOW}{BOLD}│ ZIP Code      : {RESET}{zipc}
+{YELLOW}{BOLD}│ Timezone      : {RESET}{tz}
+{YELLOW}{BOLD}│ ISP           : {RESET}{isp}
+{YELLOW}{BOLD}│ Organization  : {RESET}{org}
+{YELLOW}{BOLD}│ AS            : {RESET}{as_field}
+{YELLOW}{BOLD}│ Reverse DNS   : {RESET}{reverse}
+{YELLOW}{BOLD}│ Mobile        : {RESET}{mobile}
+{YELLOW}{BOLD}│ Proxy         : {RESET}{proxy}
+{YELLOW}{BOLD}│ Coordinates   : {RESET}{GREEN}{lat}, {lon}{RESET}
+{GREEN}{BOLD}└──────────────────────────────────────────┘{RESET}
+"""
+
+def open_map(lat, lon):
+    try:
+        url = f"https://www.google.com/maps?q={lat},{lon}"
+        webbrowser.open(url)
+        print(f"{GREEN}[+] Map opened in browser{RESET}")
+    except Exception as e:
+        print(f"{RED}[-] Failed to open browser: {e}{RESET}")
+
+def save_output_text(text, filename):
+    try:
+        Path(filename).write_text(text, encoding='utf-8')
+        print(f"{GREEN}[+] Saved to {filename}{RESET}")
+        return True
+    except Exception as e:
+        print(f"{RED}[-] Save failed: {e}{RESET}")
+        return False
+
+def save_csv(rows, filename):
+    if not rows:
+        print(f"{YELLOW}[!] No CSV rows to write{RESET}")
+        return False
+    fieldnames = list(rows[0].keys())
+    try:
+        with open(filename, 'w', newline='', encoding='utf-8') as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames, quoting=csv.QUOTE_MINIMAL)
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"{GREEN}[+] CSV saved to {filename}{RESET}")
+        return True
+    except Exception as e:
+        print(f"{RED}[-] CSV save failed: {e}{RESET}")
+        return False
+
+def worker_task(ip, args):
+    data, error = get_ip_info(ip, timeout=args.timeout, provider=args.provider)
+    if error:
+        return ip, None, error
+    if args.csv:
+        row = format_output(data, csv_mode=True)
+        return ip, row, None
+    else:
+        out = format_output(data, short=args.short, csv_mode=False)
+        return ip, out, None
+
+def process_batch(ips, args):
+    results_print = []
+    csv_rows = []
+
+    if args.max_workers > 1:
+        with ThreadPoolExecutor(max_workers=args.max_workers) as ex:
+            futures = {ex.submit(worker_task, ip, args): ip for ip in ips}
+            use_progress = (tqdm is not None) and (not args.no_progress) and (not args.verbose)
+            iterator = tqdm(as_completed(futures), total=len(futures), desc='IPs') if use_progress else as_completed(futures)
+            for fut in iterator:
+                try:
+                    ip, payload, error = fut.result()
+                except Exception as e:
+                    print(f"{RED}[-] Worker error: {e}{RESET}")
+                    continue
+                if error:
+                    print(f"{RED}[-] {ip}: {error}{RESET}")
+                    continue
+                if args.csv:
+                    csv_rows.append(payload)
+                    if not args.verbose:
+                        # minimal CSV-like print for console
+                        print(f"{payload.get('ip')},{payload.get('city')},{payload.get('region')},{payload.get('country')},{payload.get('isp')},{payload.get('lat')},{payload.get('lon')}")
+                else:
+                    results_print.append(payload)
+                    print(payload)
+                # delay to reduce chance of rate-limiting
+                try:
+                    time.sleep(max(0, float(args.delay)))
+                except Exception:
+                    pass
+    else:
+        for i, ip in enumerate(ips, 1):
+            ip, payload, error = worker_task(ip, args)
+            if error:
+                print(f"{RED}[-] {ip}: {error}{RESET}")
+                continue
+            if args.csv:
+                csv_rows.append(payload)
+                print(f"{payload.get('ip')},{payload.get('city')},{payload.get('region')},{payload.get('country')},{payload.get('isp')},{payload.get('lat')},{payload.get('lon')}")
+            else:
+                results_print.append(payload)
+                print(payload)
+            try:
+                time.sleep(max(0, float(args.delay)))
+            except Exception:
+                pass
+
+    if args.output:
+        if args.csv:
+            save_csv(csv_rows, args.output)
+        else:
+            header = f"# IPDRONE v2.0 - Results\n# Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            save_output_text(header + "\n".join(results_print), args.output)
+
+    print(f"\n{GREEN}[+] Done processing{RESET}")
+
+def process_single(ip, args):
+    data, error = get_ip_info(ip, timeout=args.timeout, provider=args.provider)
+    if error:
+        print(f"{RED}[-] {error}{RESET}")
+        return
+    if args.csv:
+        row = format_output(data, csv_mode=True)
+        if args.output:
+            save_csv([row], args.output)
+        print(f"{row.get('ip')},{row.get('city')},{row.get('region')},{row.get('country')},{row.get('isp')},{row.get('lat')},{row.get('lon')}")
+    else:
+        out = format_output(data, short=args.short, csv_mode=False)
+        print(out)
+        if args.output:
+            header = f"# IPDRONE v2.0 - Results\n# Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            save_output_text(header + out, args.output)
+        if args.map and data.get('lat') and data.get('lon'):
+            open_map(data.get('lat'), data.get('lon'))
+
+def main():
+    print(BANNER)
+    args = parse_arguments()
+
+    if args.own:
+        if args.verbose:
+            print(f"{BLUE}[*] Detecting your public IP...{RESET}")
+        own = get_own_ip()
+        if not own:
+            print(f"{RED}[-] Could not detect public IP{RESET}")
+            sys.exit(1)
+        args.target = own
+
+    if not args.target and not args.file:
+        print(f"{RED}[-] Please specify --target or --file{RESET}")
+        sys.exit(1)
+
+    if args.file:
+        try:
+            txt = Path(args.file).read_text(encoding='utf-8')
+            ips = [l.strip() for l in txt.splitlines() if l.strip()]
+            if not ips:
+                print(f"{RED}[-] File is empty or contains no valid IPs{RESET}")
+                return
+            process_batch(ips, args)
+        except FileNotFoundError:
+            print(f"{RED}[-] File not found: {args.file}{RESET}")
+    else:
+        process_single(args.target, args)
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        print(f"\n{YELLOW}[!] Terminated by user{RESET}")
+        sys.exit(0)
+    except Exception as e:
+        print(f"{RED}[-] Fatal error: {e}{RESET}")
+        sys.exit(1)
